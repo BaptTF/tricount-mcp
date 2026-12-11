@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import importlib.metadata
 import json
+import logging
 import os
 import sys
 from datetime import date, datetime, time, timezone
@@ -529,6 +530,9 @@ def delete_entry(acting_as: str, entry_id: int, tricount: str | None = None, con
 
 
 def main() -> None:
+    # httpx logs each request URL at INFO, including the share key in the query string.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     port = os.environ.get("PORT")
     if port:  # Cloud Run (o cualquier despliegue HTTP): streamable HTTP sin estado
         server.run("streamable-http", host="0.0.0.0", port=int(port), stateless_http=True, json_response=True)
