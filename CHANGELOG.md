@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `TRICOUNT_<ALIAS>` variables register named tricounts, accepted by the `tricount` parameter of
+  every tool, and the new `list_tricounts` tool lists them without exposing links or keys.
+
+### Changed
+
+- `connect_tricount` returns `alias` instead of `key` for registered tricounts, and registered
+  links and keys are masked in errors and the audit log.
+
 ## [0.1.2] - 2026-11-23
 
 ### Fixed

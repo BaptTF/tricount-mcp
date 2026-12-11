@@ -14,7 +14,7 @@ import httpx
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from tricount_client import Entry, Tricount, TricountClient, fmt, split_amount
+from tricount_client import Entry, Tricount, TricountClient, fmt, parse_key, split_amount
 
 TYPE_LABELS = {"NORMAL": "gasto", "INCOME": "ingreso", "BALANCE": "reembolso"}
 CATEGORIES = {"TRAVEL", "ENTERTAINMENT", "GROCERIES", "HEALTHCARE", "INSURANCE", "RENT_AND_UTILITIES",
@@ -29,9 +29,10 @@ ACTING_AS_DOC = ("acting_as: el miembro del tricount que es el usuario con quien
 INSTRUCTIONS = """\
 Servidor para consultar y editar tricounts (gastos compartidos). Sigue este flujo:
 
-1. Tricount: si el usuario no ha dado el link de un tricount (https://tricount.com/tXXXX), pídeselo.
-   No inventes ni reutilices keys de otras conversaciones.
-2. Conectar: llama a connect_tricount con ese link. Muéstrale los miembros y PREGÚNTALE cuál de ellos
+1. Tricount: llama a list_tricounts; si hay alias registrados, usa el alias que corresponda (nunca
+   pidas ni muestres links). Si no hay ninguno y el usuario no ha dado el link de un tricount
+   (https://tricount.com/tXXXX), pídeselo. No inventes ni reutilices keys de otras conversaciones.
+2. Conectar: llama a connect_tricount con ese alias o link. Muéstrale los miembros y PREGÚNTALE cuál de ellos
    es. No lo deduzcas de su nombre de cuenta, su correo ni de conversaciones anteriores: pregunta y
    espera la respuesta. Hay nombres parecidos y equivocarse carga gastos a otra persona.
 3. Identidad: usa ese miembro como acting_as en toda escritura. "Yo", "me", "conmigo" = acting_as.
@@ -65,12 +66,64 @@ def _tool():
             try:
                 return fn(*args, **kwargs)
             except (ValueError, RuntimeError, httpx.HTTPError) as exc:
-                raise ToolError(str(exc)) from exc
+                raise ToolError(_redact(str(exc))) from exc
 
         return _register()(wrapper)
 
     return decorator
 client = TricountClient()
+
+# Tricounts registrados en el servidor: TRICOUNT_<ALIAS>=link o key. Así el cliente MCP trabaja con
+# el alias y nunca ve la key, que da acceso al tricount. TRICOUNT_DEFAULT es el tricount por defecto.
+ALIAS_PREFIX = "TRICOUNT_"
+DEFAULT_VAR = "TRICOUNT_DEFAULT"
+
+
+def _aliases() -> dict[str, str]:
+    """alias (minúsculas) -> link o key. Se lee del entorno en cada llamada."""
+    return {
+        name[len(ALIAS_PREFIX):].lower(): value.strip()
+        for name, value in os.environ.items()
+        if name.startswith(ALIAS_PREFIX) and name != DEFAULT_VAR and len(name) > len(ALIAS_PREFIX) and value.strip()
+    }
+
+
+def _safe_key(value: str) -> str | None:
+    try:
+        return parse_key(value)
+    except ValueError:
+        return None
+
+
+def _registry() -> dict[str, str]:
+    """Alias registrados, más "default" si TRICOUNT_DEFAULT no es ya uno de ellos."""
+    reg = _aliases()
+    default = (os.environ.get(DEFAULT_VAR) or "").strip()
+    if default and _safe_key(default) not in {_safe_key(v) for v in reg.values()}:
+        reg = {"default": default, **reg}
+    return reg
+
+
+def _default_value() -> str | None:
+    """TRICOUNT_DEFAULT; si falta y hay un único alias, ese."""
+    default = (os.environ.get(DEFAULT_VAR) or "").strip()
+    if default:
+        return default
+    reg = _aliases()
+    return next(iter(reg.values())) if len(reg) == 1 else None
+
+
+def _alias_of(key: str) -> str | None:
+    return next((a for a, v in _registry().items() if _safe_key(v) == key), None)
+
+
+def _redact(text: str) -> str:
+    """Sustituye en un mensaje los links y keys registrados por su alias."""
+    for alias, value in _registry().items():
+        for secret in (value, _safe_key(value)):
+            if secret:
+                text = text.replace(secret, f"<{alias}>")
+    return text
 
 
 def _audit(action: str, t: Tricount, acting_as: str, **details) -> None:
@@ -78,17 +131,21 @@ def _audit(action: str, t: Tricount, acting_as: str, **details) -> None:
     record = {
         "severity": "NOTICE",
         "message": f"{acting_as} {action} en '{t.title}'",
-        "audit": {"action": action, "acting_as": acting_as, "tricount": t.title, "tricount_key": t.key,
+        "audit": {"action": action, "acting_as": acting_as, "tricount": t.title,
+                  "tricount_key": _alias_of(t.key) or t.key,
                   "time": datetime.now(timezone.utc).isoformat(), **details},
     }
     print(json.dumps(record, ensure_ascii=False, default=str), file=sys.stderr, flush=True)
 
 
 def _resolve(tricount: str | None) -> str:
-    tricount = tricount or os.environ.get("TRICOUNT_DEFAULT")
+    """Alias registrado -> su link; si no, el link o key tal cual; sin valor, el tricount por defecto."""
+    tricount = (tricount or "").strip()
     if not tricount:
-        raise ValueError("Falta el link o key del tricount.")
-    return tricount
+        tricount = _default_value() or ""
+    if not tricount:
+        raise ValueError("Falta el alias, link o key del tricount.")
+    return _registry().get(tricount.lower(), tricount)
 
 
 def _match(name: str, members: list[str]) -> str:
@@ -118,18 +175,19 @@ def _entry_dict(e: Entry) -> dict:
 
 
 @_tool()
-def connect_tricount(tricount: str) -> dict:
-    """Primer paso al trabajar con un tricount: valida el link y devuelve su título y miembros.
+def connect_tricount(tricount: str | None = None) -> dict:
+    """Primer paso al trabajar con un tricount: valida el tricount y devuelve su título y miembros.
     Después pregúntale al usuario cuál de esos miembros es él o ella, y usa ese nombre como
     acting_as en las herramientas que escriben.
 
     Args:
-        tricount: link (https://tricount.com/tXXXX) o key del tricount.
+        tricount: alias de list_tricounts, o link (https://tricount.com/tXXXX) o key del tricount.
     """
-    t = client.get_tricount(tricount, fresh=True)
+    t = client.get_tricount(_resolve(tricount), fresh=True)
+    alias = _alias_of(t.key)
     return {
         "titulo": t.title,
-        "key": t.key,
+        **({"alias": alias} if alias else {"key": t.key}),
         "moneda": t.currency,
         "miembros": t.members,
         "cantidad_movimientos": len(t.entries),
@@ -139,12 +197,29 @@ def connect_tricount(tricount: str) -> dict:
 
 
 @_tool()
+def list_tricounts() -> dict:
+    """Lista los tricounts registrados en el servidor: alias (para el parámetro tricount de las
+    demás herramientas) y título. Nunca devuelve sus links ni keys."""
+    default = _default_value()
+    default_key = _safe_key(default) if default else None
+    out = []
+    for alias, value in sorted(_registry().items()):
+        item: dict = {"alias": alias, "por_defecto": _safe_key(value) == default_key}
+        try:
+            item["titulo"] = client.get_tricount(value).title
+        except (ValueError, RuntimeError, httpx.HTTPError) as exc:
+            item["error"] = _redact(str(exc))
+        out.append(item)
+    return {"tricounts": out}
+
+
+@_tool()
 def get_tricount_summary(tricount: str | None = None) -> dict:
     """Resumen de un tricount: título, moneda, miembros, gasto total, balances de cada
     miembro y las transferencias sugeridas para saldar las deudas.
 
     Args:
-        tricount: link (https://tricount.com/tXXXX) o key del tricount.
+        tricount: alias de list_tricounts, o link (https://tricount.com/tXXXX) o key del tricount.
     """
     t = client.get_tricount(_resolve(tricount))
     expenses = [e for e in t.entries if e.type != "BALANCE"]
@@ -178,7 +253,7 @@ def list_expenses(
     """Lista los movimientos de un tricount (más recientes primero), con filtros opcionales.
 
     Args:
-        tricount: link o key del tricount.
+        tricount: alias de list_tricounts, o link o key del tricount.
         paid_by: solo los que pagó este miembro.
         involving: solo los que incluyen a este miembro en el reparto.
         search: texto a buscar en la descripción o categoría.
@@ -221,7 +296,7 @@ def get_member_detail(member: str, tricount: str | None = None) -> dict:
 
     Args:
         member: nombre del miembro (acepta coincidencia parcial).
-        tricount: link o key del tricount.
+        tricount: alias de list_tricounts, o link o key del tricount.
     """
     t = client.get_tricount(_resolve(tricount))
     who = _match(member, t.members)
@@ -314,7 +389,7 @@ def create_expense(
         description: qué se compró.
         amount: monto total (positivo), en la moneda del tricount.
         paid_by: quién pagó ("yo" = acting_as).
-        tricount: link o key del tricount.
+        tricount: alias de list_tricounts, o link o key del tricount.
         category: FOOD_AND_DRINK, GROCERIES, TRANSPORT, TRAVEL, ENTERTAINMENT, SHOPPING,
             RENT_AND_UTILITIES, HEALTHCARE, INSURANCE, OTHER; o un texto libre (categoría personalizada).
         expense_date: fecha del gasto (YYYY-MM-DD); por defecto hoy.
@@ -389,7 +464,7 @@ def create_reimbursement(
         from_member: quién paga la deuda.
         to_member: quién recibe el dinero.
         amount: monto transferido (positivo).
-        tricount: link o key del tricount.
+        tricount: alias de list_tricounts, o link o key del tricount.
         description: texto del movimiento.
         reimbursement_date: fecha (YYYY-MM-DD); por defecto hoy.
         confirm: true para guardar de verdad.
@@ -437,7 +512,7 @@ def delete_entry(acting_as: str, entry_id: int, tricount: str | None = None, con
     Args:
         {acting_as}
         entry_id: id del movimiento.
-        tricount: link o key del tricount.
+        tricount: alias de list_tricounts, o link o key del tricount.
         confirm: true para borrar de verdad.
     """
     t = client.get_tricount(_resolve(tricount), fresh=True)

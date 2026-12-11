@@ -30,6 +30,7 @@ Ask things like:
 | Tool                   | What it does                                                        |
 | ---------------------- | ------------------------------------------------------------------- |
 | `connect_tricount`     | First step: validates the link and returns the members              |
+| `list_tricounts`       | Registered tricount aliases and their titles (never the links)      |
 | `get_tricount_summary` | Members, total spent, balances and suggested transfers to settle up |
 | `list_expenses`        | Transactions, filtered by who paid, who is involved, text and dates |
 | `get_member_detail`    | How much a person paid, their share and their spending by category  |
@@ -156,12 +157,25 @@ internet over HTTP. See [Deploy your own instance](#deploy-your-own-instance).
 | Variable              | Purpose                                                              |
 | --------------------- | -------------------------------------------------------------------- |
 | `TRICOUNT_DEFAULT`    | Link or key of a tricount to use when you don't specify one          |
+| `TRICOUNT_<ALIAS>`    | Link or key of a named tricount (see [Aliases](#tricount-aliases))   |
 | `TRICOUNT_USER_AGENT` | User-Agent sent to the API (see [disclaimers](#disclaimers))         |
 | `PORT`                | If set, the server uses HTTP at `/mcp` on that port instead of stdio |
 
 
 In the `mcpServers` format, add variables with
 `"env": {"TRICOUNT_DEFAULT": "https://tricount.com/tXXXX"}` inside the server entry.
+
+### Tricount aliases
+
+Every variable `TRICOUNT_<ALIAS>` registers a tricount under a short name: `TRICOUNT_COLOC` becomes
+`coloc` (lowercase, case-insensitive). The `tricount` parameter of every tool then accepts the alias
+instead of a link, so the assistant never needs to see the link, which gives access to the tricount.
+
+- `list_tricounts` returns each alias with its title, never the link or key.
+- Links and keys of registered tricounts are masked in tool results, errors and the audit log.
+- A link or key passed directly still works. `TRICOUNT_DEFAULT` stays the default; without it, a
+  single registered alias is used as the default.
+- Variables are read on every call, but changing them needs a restart in a container.
 
 ## Deploy your own instance
 
@@ -196,6 +210,7 @@ gcloud logging read "resource.type=cloud_run_revision AND jsonPayload.audit.acti
 
 ## Tests
 
+- `python -m unittest test_aliases`: offline unit tests for the aliases (Tricount client mocked).
 - `test_stdio.py [link]`: read test against an existing tricount.
 - `test_write.py [http-url]`: creates its **own throwaway tricount**, exercises every write,
 checks the balances and deletes it at the end. Without arguments it uses stdio; with a URL
